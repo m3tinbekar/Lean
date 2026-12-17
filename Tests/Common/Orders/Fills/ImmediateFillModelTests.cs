@@ -871,6 +871,49 @@ namespace QuantConnect.Tests.Common.Orders.Fills
             Assert.AreEqual(OrderStatus.Filled, fill.Status);
         }
 
+        [TestCase(OrderDirection.Sell)]
+        [TestCase(OrderDirection.Buy)]
+        public void LimitIfTouchedFillDoesNotUseOppositeSideOfOneSidedQuoteBar(OrderDirection direction)
+        {
+            var model = new ImmediateFillModel();
+            var configTradeBar = CreateTradeBarConfig(Symbols.SPY, false);
+            var configQuoteBar = new SubscriptionDataConfig(configTradeBar, typeof(QuoteBar));
+            var configProvider = new MockSubscriptionDataConfigProvider(configQuoteBar);
+            configProvider.SubscriptionDataConfigs.Add(configTradeBar);
+            var security = GetSecurity(configTradeBar);
+            security.SetLocalTimeKeeper(TimeKeeper.GetLocalTimeKeeper(TimeZones.NewYork));
+
+            var orderTime = Noon.ConvertToUtc(security.Exchange.TimeZone);
+            LimitIfTouchedOrder order;
+            if (direction == OrderDirection.Sell)
+            {
+                // Base FillModel.LimitIfTouchedFill checks GetAskPrice >= LimitPrice for Sell orders.
+                // A bid-only QuoteBar with Bid.Close >= LimitPrice must not be used as the ask price.
+                order = new LimitIfTouchedOrder(Symbols.SPY, -100, 101.5m, 105m, orderTime);
+                security.SetMarketPrice(new TradeBar(Noon, Symbols.SPY, 102m, 103m, 102m, 102m, 100));
+                security.SetMarketPrice(new QuoteBar(Noon, Symbols.SPY, new Bar(106m, 106m, 106m, 106m), 100, null, 0));
+            }
+            else
+            {
+                // Base FillModel.LimitIfTouchedFill checks GetBidPrice <= LimitPrice for Buy orders.
+                // An ask-only QuoteBar with Ask.Close <= LimitPrice must not be used as the bid price.
+                order = new LimitIfTouchedOrder(Symbols.SPY, 100, 101.5m, 100m, orderTime);
+                security.SetMarketPrice(new TradeBar(Noon, Symbols.SPY, 101m, 101m, 100.5m, 101m, 100));
+                security.SetMarketPrice(new QuoteBar(Noon, Symbols.SPY, null, 0, new Bar(99m, 99m, 99m, 99m), 100));
+            }
+
+            var fill = model.Fill(new FillModelParameters(
+                security,
+                order,
+                configProvider,
+                Time.OneHour,
+                null)).Single();
+
+            Assert.AreEqual(OrderStatus.None, fill.Status);
+            Assert.AreEqual(0, fill.FillQuantity);
+            Assert.AreEqual(0, fill.FillPrice);
+        }
+
         [TestCase(true)]
         [TestCase(false)]
         public void PerformsMarketOnOpenUsingOpenPrice(bool isInternal)

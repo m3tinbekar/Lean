@@ -1538,6 +1538,148 @@ namespace QuantConnect.Tests.Common.Orders.Fills
             Assert.AreEqual(OrderStatus.Filled, fill.Status);
         }
 
+        [TestCase(OrderDirection.Sell, true, false, 405.355, "Warning: No quote information")]
+        [TestCase(OrderDirection.Buy, true, false, 408.29, "")]
+        [TestCase(OrderDirection.Buy, false, false, 405.355, "Warning: No quote information")]
+        [TestCase(OrderDirection.Sell, false, false, 405.00, "")]
+        [TestCase(OrderDirection.Sell, true, true, 405.355, "Warning: No quote information")]
+        [TestCase(OrderDirection.Buy, false, true, 405.355, "Warning: No quote information")]
+        public void MarketFillDoesNotUseOppositeSideOfOneSidedQuoteBar(
+            OrderDirection direction,
+            bool askOnly,
+            bool emptyMissingSide,
+            decimal expectedFillPrice,
+            string expectedMessagePrefix)
+        {
+            var configTradeBar = CreateTradeBarConfig(Symbols.SPY);
+            var configQuoteBar = new SubscriptionDataConfig(configTradeBar, typeof(QuoteBar));
+            var configProvider = new MockSubscriptionDataConfigProvider(configQuoteBar);
+            configProvider.SubscriptionDataConfigs.Add(configTradeBar);
+            var equity = CreateEquity(configTradeBar);
+
+            var orderTime = Noon.ConvertToUtc(equity.Exchange.TimeZone);
+            var barTime = Noon.AddMinutes(-1);
+
+            var bidBar = askOnly ? (emptyMissingSide ? new Bar() : null) : new Bar(405.00m, 405.50m, 404.00m, 405.00m);
+            var askBar = askOnly ? new Bar(420.00m, 420.00m, 408.29m, 408.29m) : (emptyMissingSide ? new Bar() : null);
+
+            equity.SetMarketPrice(new TradeBar(barTime, Symbols.SPY, 403.40m, 407.37m, 403.40m, 405.355m, 1697, Time.OneMinute));
+            equity.SetMarketPrice(new QuoteBar(barTime, Symbols.SPY, bidBar, askOnly ? 0 : 100, askBar, askOnly ? 280 : 0, Time.OneMinute));
+
+            var model = (EquityFillModel)equity.FillModel;
+            var quantity = direction == OrderDirection.Buy ? 100 : -100;
+            var order = new MarketOrder(Symbols.SPY, quantity, orderTime);
+            var parameters = new FillModelParameters(equity, order, configProvider, Time.OneHour, null);
+
+            var fill = model.Fill(parameters).Single();
+
+            Assert.AreEqual(OrderStatus.Filled, fill.Status);
+            Assert.AreEqual(order.Quantity, fill.FillQuantity);
+            Assert.AreEqual(expectedFillPrice, fill.FillPrice);
+            if (string.IsNullOrEmpty(expectedMessagePrefix))
+            {
+                Assert.IsEmpty(fill.Message);
+            }
+            else
+            {
+                Assert.IsTrue(fill.Message.StartsWith(expectedMessagePrefix, StringComparison.InvariantCultureIgnoreCase));
+            }
+        }
+
+        [TestCase(OrderDirection.Sell, true)]
+        [TestCase(OrderDirection.Buy, false)]
+        public void MarketFillFallsBackToTradeBarOnStaleOneSidedQuoteBar(OrderDirection direction, bool askOnly)
+        {
+            var configTradeBar = CreateTradeBarConfig(Symbols.SPY);
+            var configQuoteBar = new SubscriptionDataConfig(configTradeBar, typeof(QuoteBar));
+            var configProvider = new MockSubscriptionDataConfigProvider(configQuoteBar);
+            configProvider.SubscriptionDataConfigs.Add(configTradeBar);
+            var equity = CreateEquity(configTradeBar);
+
+            var orderTime = Noon.ConvertToUtc(equity.Exchange.TimeZone);
+            // Data 30 seconds old: with a zero stale-price window it takes the stale branch,
+            // while remaining within one minute bar so the order still fills.
+            var staleBarStart = Noon.AddSeconds(-30).Add(-Time.OneMinute);
+
+            const decimal tradeClose = 405.355m;
+            var bidBar = askOnly ? null : new Bar(405.00m, 405.50m, 404.00m, 405.00m);
+            var askBar = askOnly ? new Bar(420.00m, 420.00m, 408.29m, 408.29m) : null;
+
+            equity.SetMarketPrice(new TradeBar(staleBarStart, Symbols.SPY, 403.40m, 407.37m, 403.40m, tradeClose, 1697, Time.OneMinute));
+            equity.SetMarketPrice(new QuoteBar(staleBarStart, Symbols.SPY, bidBar, askOnly ? 0 : 100, askBar, askOnly ? 280 : 0, Time.OneMinute));
+
+            var model = (EquityFillModel)equity.FillModel;
+            var quantity = direction == OrderDirection.Buy ? 100 : -100;
+            var order = new MarketOrder(Symbols.SPY, quantity, orderTime);
+            var parameters = new FillModelParameters(equity, order, configProvider, TimeSpan.Zero, null);
+
+            var fill = model.Fill(parameters).Single();
+
+            Assert.AreEqual(OrderStatus.Filled, fill.Status);
+            Assert.AreEqual(order.Quantity, fill.FillQuantity);
+            Assert.AreEqual(tradeClose, fill.FillPrice);
+            Assert.IsTrue(fill.Message.StartsWith("Warning: No quote information", StringComparison.InvariantCultureIgnoreCase));
+        }
+
+        [TestCase(OrderDirection.Sell, true)]
+        [TestCase(OrderDirection.Buy, false)]
+        public void MarketFillThrowsWhenOnlyOppositeSidedQuoteBarAvailable(OrderDirection direction, bool askOnly)
+        {
+            var configQuoteBar = CreateQuoteBarConfig(Symbols.SPY);
+            var configProvider = new MockSubscriptionDataConfigProvider(configQuoteBar);
+            var equity = CreateEquity(configQuoteBar);
+
+            var orderTime = Noon.ConvertToUtc(equity.Exchange.TimeZone);
+            var barTime = Noon.AddMinutes(-1);
+
+            var bidBar = askOnly ? null : new Bar(405.00m, 405.50m, 404.00m, 405.00m);
+            var askBar = askOnly ? new Bar(420.00m, 420.00m, 408.29m, 408.29m) : null;
+            equity.SetMarketPrice(new QuoteBar(barTime, Symbols.SPY, bidBar, askOnly ? 0 : 100, askBar, askOnly ? 280 : 0, Time.OneMinute));
+
+            var model = (EquityFillModel)equity.FillModel;
+            var quantity = direction == OrderDirection.Buy ? 100 : -100;
+            var order = new MarketOrder(Symbols.SPY, quantity, orderTime);
+            var parameters = new FillModelParameters(equity, order, configProvider, Time.OneHour, null);
+
+            Assert.Throws<InvalidOperationException>(() => model.Fill(parameters));
+        }
+
+        [TestCase(OrderDirection.Sell)]
+        [TestCase(OrderDirection.Buy)]
+        public void LimitIfTouchedFillFallsBackToTradeBarOnOneSidedQuoteBar(OrderDirection direction)
+        {
+            var configTradeBar = CreateTradeBarConfig(Symbols.SPY);
+            var configQuoteBar = new SubscriptionDataConfig(configTradeBar, typeof(QuoteBar));
+            var configProvider = new MockSubscriptionDataConfigProvider(configQuoteBar);
+            configProvider.SubscriptionDataConfigs.Add(configTradeBar);
+            var equity = CreateEquity(configTradeBar);
+
+            var orderTime = Noon.ConvertToUtc(equity.Exchange.TimeZone);
+            var model = (EquityFillModel)equity.FillModel;
+
+            // Trigger is touched by the TradeBar, while the opposite side of the one-sided QuoteBar would
+            // satisfy the LimitPrice, whereas TradeBar.Close does not.
+            LimitIfTouchedOrder order;
+            if (direction == OrderDirection.Sell)
+            {
+                order = new LimitIfTouchedOrder(Symbols.SPY, -100, 101.5m, 105m, orderTime);
+                equity.SetMarketPrice(new TradeBar(Noon, Symbols.SPY, 102m, 103m, 102m, 102m, 100));
+                equity.SetMarketPrice(new QuoteBar(Noon, Symbols.SPY, null, 0, new Bar(106m, 106m, 106m, 106m), 100));
+            }
+            else
+            {
+                order = new LimitIfTouchedOrder(Symbols.SPY, 100, 101.5m, 100m, orderTime);
+                equity.SetMarketPrice(new TradeBar(Noon, Symbols.SPY, 101m, 101m, 100.5m, 101m, 100));
+                equity.SetMarketPrice(new QuoteBar(Noon, Symbols.SPY, new Bar(99m, 99m, 99m, 99m), 100, null, 0));
+            }
+
+            var fill = model.Fill(new FillModelParameters(equity, order, configProvider, Time.OneHour, null)).Single();
+
+            Assert.AreEqual(OrderStatus.None, fill.Status);
+            Assert.AreEqual(0, fill.FillQuantity);
+            Assert.AreEqual(0, fill.FillPrice);
+        }
+
         private Equity CreateEquity(SubscriptionDataConfig config)
         {
             var equity = new Equity(
